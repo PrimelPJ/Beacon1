@@ -48,19 +48,46 @@ def _to_decimal(obj):
     return json.loads(json.dumps(obj), parse_float=Decimal)
 
 
+def _is_valid(t) -> bool:
+    """A usable record is an object with a text device_id and an integer ts.
+
+    Anything else is dropped. Raising on it would make Lambda retry the whole
+    Kinesis batch forever and block the other robots on the shard.
+    """
+    return (
+        isinstance(t, dict)
+        and isinstance(t.get("device_id"), str)
+        and bool(t["device_id"])
+        and isinstance(t.get("ts"), int)
+        and not isinstance(t["ts"], bool)
+    )
+
+
+def _section(t: dict, key: str) -> dict:
+    value = t.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _number(value):
+    """Return value if it is a real number, otherwise None (bool is not a number here)."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    return None
+
+
 def _evaluate_alerts(t: dict) -> list:
     alerts = []
-    battery = (t.get("battery") or {}).get("percent")
+    battery = _number(_section(t, "battery").get("percent"))
     if battery is not None and battery <= CRITICAL_BATTERY_PCT:
         alerts.append(f"battery critical: {battery}%")
     elif battery is not None and battery <= LOW_BATTERY_PCT:
         alerts.append(f"battery low: {battery}%")
 
-    health = t.get("health") or {}
+    health = _section(t, "health")
     if not health.get("ok", True):
         alerts.append(f"diagnostics {health.get('diagnostics')}: {health.get('faults')}")
 
-    odom_age = health.get("odom_age_s")
+    odom_age = _number(health.get("odom_age_s"))
     if odom_age is not None and odom_age > STALE_ODOM_S:
         alerts.append(f"odometry stale for {odom_age}s")
     return alerts
@@ -69,8 +96,8 @@ def _evaluate_alerts(t: dict) -> list:
 def _emit_metrics(t: dict) -> None:
     device_id = t["device_id"]
     data = []
-    battery = (t.get("battery") or {}).get("percent")
-    speed = (t.get("velocity") or {}).get("linear")
+    battery = _number(_section(t, "battery").get("percent"))
+    speed = _number(_section(t, "velocity").get("linear"))
     if battery is not None:
         data.append({"MetricName": "BatteryPercent", "Value": battery, "Unit": "Percent",
                      "Dimensions": [{"Name": "DeviceId", "Value": device_id}]})
@@ -107,7 +134,7 @@ def handler(event, context):
             t = json.loads(raw)
         except ValueError:
             continue
-        if "device_id" not in t or "ts" not in t:
+        if not _is_valid(t):
             continue
 
         _persist(t)
